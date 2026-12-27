@@ -46,7 +46,7 @@ fn module_path() -> PathBuf {
     })
 }
 
-/// The simulated SD card. It is kept between runs.
+/// The SD card to use until someone opens one. It is kept between runs.
 pub fn sd_card() -> std::io::Result<PathBuf> {
     let path = match std::env::var_os("COMPANION_SD_CARD") {
         Some(path) => path.into(),
@@ -72,6 +72,8 @@ enum Dragged {
 type Area = Rc<Cell<Bounds<Pixels>>>;
 
 pub struct RadioView {
+    /// The folder that the radio uses as its SD card.
+    card: Option<PathBuf>,
     simulator: Option<Simulator>,
     error: Option<String>,
     screen: Option<Arc<RenderImage>>,
@@ -98,6 +100,7 @@ pub struct RadioView {
 impl RadioView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
+            card: sd_card().ok(),
             simulator: None,
             error: None,
             screen: None,
@@ -138,6 +141,11 @@ impl RadioView {
             .spawn(async move { drop(simulator) })
     }
 
+    /// Puts in another SD card. The radio must be off.
+    pub fn set_card(&mut self, card: PathBuf) {
+        self.card = Some(card);
+    }
+
     fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let stopped = self.stop(cx);
         self._refresh = Some(cx.spawn_in(window, async move |this, cx| {
@@ -150,11 +158,12 @@ impl RadioView {
     pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
         self.sequence = 0;
+        let card = self.card.clone();
         self._refresh = Some(cx.spawn_in(window, async move |this, cx| {
             let started = cx
                 .background_executor()
-                .spawn(async {
-                    let sd_card = sd_card().map_err(|e| e.to_string())?;
+                .spawn(async move {
+                    let sd_card = card.ok_or("The simulated SD card can't be opened")?;
                     Simulator::start(Config {
                         module: module_path(),
                         sd_card,

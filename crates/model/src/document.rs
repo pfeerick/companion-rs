@@ -75,6 +75,22 @@ struct ListStyle {
     dash_alone: bool,
 }
 
+impl ListStyle {
+    /// How the firmware lays out a list whose own key is at `column`.
+    fn firmware(column: usize) -> Self {
+        Self {
+            dash: column + 1,
+            key: column + 3,
+            dash_alone: true,
+        }
+    }
+
+    /// How much further in the entries inside an item's entry are.
+    fn step(self) -> usize {
+        if self.dash_alone { 3 } else { 2 }
+    }
+}
+
 /// A file made of `key: value` lines. Line numbers identify its entries, and
 /// change when items are inserted or removed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -202,15 +218,9 @@ impl Document {
 
     /// Inserts a list item before the item now at `index`.
     pub fn insert_item(&mut self, parent: usize, index: usize, entries: &[(&str, String)]) {
-        let style = self.list_style(parent).unwrap_or_else(|| {
-            let column = self.lines[parent].key_column().unwrap_or(0);
-            // As the firmware does it.
-            ListStyle {
-                dash: column + 1,
-                key: column + 3,
-                dash_alone: true,
-            }
-        });
+        let style = self.list_style(parent).unwrap_or(ListStyle::firmware(
+            self.lines[parent].key_column().unwrap_or(0),
+        ));
         let ending = self.ending().to_owned();
         let mut text = format!("{:1$}-", "", style.dash);
         if style.dash_alone {
@@ -277,8 +287,10 @@ impl Document {
 
     /// Replaces an entry and everything nested in it.
     pub fn replace_section(&mut self, at: usize, text: &str) {
+        let ending = self.ending().to_owned();
         self.lines.drain(at..self.block(Some(at)).end);
-        self.insert_text(at, text);
+        let text: String = text.lines().flat_map(|line| [line, &ending]).collect();
+        self.insert_text(at, &text);
     }
 
     pub fn remove_section(&mut self, at: usize) {
@@ -287,8 +299,14 @@ impl Document {
 
     /// Every value in a list item, as paths such as `curve.type`.
     pub fn flatten(&self, item: &Range<usize>) -> Vec<(String, String)> {
+        let values = self.paths(item).into_iter();
+        values.map(|(path, at)| (path, self.value(at))).collect()
+    }
+
+    /// Every entry in a list item, by its path.
+    pub fn paths(&self, item: &Range<usize>) -> Vec<(String, usize)> {
         let mut parents: Vec<(usize, String)> = Vec::new();
-        let mut values = Vec::new();
+        let mut paths = Vec::new();
         for at in item.clone() {
             let line = &self.lines[at];
             let (Some(column), Some(key)) = (line.key_column(), line.key()) else {
@@ -299,10 +317,44 @@ impl Document {
                 Some((_, parent)) => format!("{parent}.{key}"),
                 None => key.into(),
             };
-            values.push((path.clone(), self.value(at)));
+            paths.push((path.clone(), at));
             parents.push((column, path));
         }
-        values
+        paths
+    }
+
+    /// An entry's value as it is written.
+    pub fn raw(&self, at: usize) -> &str {
+        let line = &self.lines[at];
+        &line.text[line.value.clone()]
+    }
+
+    /// Inserts a copy of another document's list item before the item now at
+    /// `index`, laid out like its new neighbours.
+    pub fn copy_item(&mut self, parent: usize, index: usize, from: &Self, item: Range<usize>) {
+        let style = self.list_style(parent).unwrap_or(ListStyle::firmware(
+            self.lines[parent].key_column().unwrap_or(0),
+        ));
+        let ending = self.ending().to_owned();
+        let mut text = format!("{:1$}-", "", style.dash);
+        if style.dash_alone {
+            text += &ending;
+        }
+        let mut parents: Vec<usize> = Vec::new();
+        for (i, (_, at)) in from.paths(&item).into_iter().enumerate() {
+            let line = &from.lines[at];
+            let own = line.key_column().unwrap_or(0);
+            parents.retain(|&parent| parent < own);
+            let column = if i == 0 && !style.dash_alone {
+                style.key - style.dash - 1
+            } else {
+                style.key + parents.len() * style.step()
+            };
+            parents.push(own);
+            let entry = &line.text[own..line.value.end];
+            text += &format!("{:column$}{entry}{ending}", "");
+        }
+        self.insert_list_text(parent, index, &text);
     }
 
     /// The line ending the document uses.

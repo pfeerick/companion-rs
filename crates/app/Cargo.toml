@@ -1,6 +1,6 @@
 [package]
 name = "companion"
-description = "EdgeTX Companion prototype"
+description = "A settings editor and simulator for EdgeTX radios"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,4 @@ gpui-kit = "1.1"
 image = { version = "0.25", default-features = false }
 model.workspace = true
 simulator.workspace = true
-
-[dev-dependencies]
 tempfile = "3"

@@ -1,7 +1,7 @@
 //! The mixes table. It shows the model selected on the simulated radio, and
-//! sends changes back to it.
+//! sends changes back to it, or saves them to a card that was opened.
 
-use std::{rc::Rc, time::Duration};
+use std::{path::PathBuf, rc::Rc, time::Duration};
 
 use gpui_kit::{
     component::{
@@ -17,10 +17,12 @@ use gpui_kit::{
     *,
 };
 use model::{
-    Amount, MAX_CHANNELS, MAX_MIXES, Mix, MixChange, Model, Multiplex, NAME_LENGTH, SdCard, label,
+    Amount, MAX_CHANNELS, MAX_MIXES, Mix, MixChange, Model, ModelFile, Multiplex, NAME_LENGTH,
+    SdCard, label,
 };
 
 use crate::{
+    card::{self, NotSaved, OpenCard},
     radio::{RadioView, sd_card},
     session::{self, Saved, Sent},
 };
@@ -413,14 +415,27 @@ impl TableDelegate for Mixes {
 }
 
 enum Notice {
-    Info(String),
+    /// Shown until the mixes in the table change from these.
+    Info(String, Model),
     Problem(String),
+}
+
+/// What "Save to card" can do.
+enum CanSave {
+    Yes,
+    NoChanges,
+    /// The reason it never can.
+    No(String),
 }
 
 pub struct MixesView {
     table: Entity<Table>,
     radio: Entity<RadioView>,
     card: Option<SdCard>,
+    /// The card that `card` is a copy of, if someone opened one.
+    open: Option<OpenCard>,
+    /// Every model on the card.
+    models: Rc<[ModelFile]>,
     /// The model as it was read from the card. The table has the edited one.
     saved: Option<Saved>,
     /// What the last look at the card found, if it was new.
@@ -428,7 +443,11 @@ pub struct MixesView {
     notice: Option<Notice>,
     /// The mixes also changed on the radio, so sending would undo that.
     conflict: bool,
-    sending: Option<Task<()>>,
+    /// The mixes also changed on the opened card, so saving would undo that.
+    card_conflict: bool,
+    /// Sending, saving, or changing to another model or card.
+    busy: Option<Task<()>>,
+    _listing: Option<Task<()>>,
     _watch: Task<()>,
     _events: [Subscription; 3],
 }
@@ -458,11 +477,15 @@ impl MixesView {
             table,
             radio,
             card,
+            open: None,
+            models: Rc::new([]),
             saved: None,
             found: None,
             notice: None,
             conflict: false,
-            sending: None,
+            card_conflict: false,
+            busy: None,
+            _listing: None,
             _events: events,
         }
     }
@@ -488,7 +511,7 @@ impl MixesView {
     }
 
     fn look(&mut self, found: Option<Saved>, cx: &mut Context<Self>) {
-        if self.sending.is_some() || self.table.read(cx).delegate().editing.is_some() {
+        if self.busy.is_some() || self.table.read(cx).delegate().editing.is_some() {
             self.found = None;
             return;
         }
@@ -509,11 +532,10 @@ impl MixesView {
             return;
         };
         if saved.path != found.path {
-            self.notice = Some(Notice::Info(
-                "The radio has another model selected. Send or discard your changes to see it."
-                    .into(),
-            ));
-            cx.notify();
+            self.inform(
+                "The radio has another model selected. Send or discard your changes to see it.",
+                cx,
+            );
         } else if !found.model.same_mixes(&saved.model) {
             self.warn_of_conflict(cx);
         }
@@ -528,6 +550,17 @@ impl MixesView {
         cx.notify();
     }
 
+    fn inform(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        let model = self.table.read(cx).delegate().model.clone();
+        self.notice = Some(Notice::Info(text.into(), model));
+        cx.notify();
+    }
+
+    fn problem(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.notice = Some(Notice::Problem(text.into()));
+        cx.notify();
+    }
+
     fn is_changed(&self, cx: &App) -> bool {
         self.saved
             .as_ref()
@@ -538,18 +571,62 @@ impl MixesView {
     fn load(&mut self, saved: Saved, cx: &mut Context<Self>) {
         self.notice = None;
         self.conflict = false;
+        self.card_conflict = false;
         let model = saved.model.clone();
         self.change(cx, |table, cx| {
             *table.delegate_mut() = Mixes::new(model);
             table.clear_selection(cx);
         });
         self.saved = Some(saved);
+        self.list_models(cx);
+    }
+
+    /// Reads the names of the card's models again.
+    fn list_models(&mut self, cx: &mut Context<Self>) {
+        let Some(card) = self.card.clone() else {
+            return;
+        };
+        self._listing = Some(cx.spawn(async move |this, cx| {
+            let models = cx
+                .background_executor()
+                .spawn(async move { card.models().unwrap_or_default() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.models = models.into();
+                cx.notify();
+            });
+        }));
     }
 
     fn discard(&mut self, cx: &mut Context<Self>) {
         if let Some(saved) = self.saved.take() {
             self.load(saved, cx);
         }
+    }
+
+    /// Does `work` while the radio is off, in the background. A running radio
+    /// would not read its files again, and might write over them. `done` runs
+    /// just before the radio starts again.
+    fn while_off<T: Send + 'static>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        let stopped = self.radio.update(cx, |radio, cx| radio.stop(cx));
+        self.notice = None;
+        self.busy = Some(cx.spawn_in(window, async move |this, cx| {
+            stopped.await;
+            let result = cx.background_executor().spawn(async move { work() }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                done(this, result, cx);
+                this.radio.update(cx, |radio, cx| radio.start(window, cx));
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// Restarts the radio with the edited mixes.
@@ -559,37 +636,263 @@ impl MixesView {
         };
         let edited = self.table.read(cx).delegate().model.clone();
         let overwrite = self.conflict;
-        // Off first: a running radio would not read the file again, and might
-        // write over it.
-        let stopped = self.radio.update(cx, |radio, cx| radio.stop(cx));
-        self.notice = None;
-        self.sending = Some(cx.spawn_in(window, async move |this, cx| {
-            stopped.await;
-            let sent = cx
+        self.while_off(
+            window,
+            cx,
+            move || session::send(&card, &saved, &edited, overwrite),
+            |this, sent, cx| match sent {
+                Sent::Done { saved, selected } => {
+                    this.load(saved, cx);
+                    this.inform(
+                        if selected {
+                            "Sent. The radio restarted with your changes."
+                        } else {
+                            "Saved, but the radio has another model selected."
+                        },
+                        cx,
+                    );
+                }
+                Sent::Conflict => this.warn_of_conflict(cx),
+                Sent::Failed(error) => this.problem(format!("Not sent: {error}"), cx),
+            },
+        );
+    }
+
+    /// Restarts the radio with another model.
+    fn choose_model(&mut self, file: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(card) = self.card.clone() else {
+            return;
+        };
+        if self.is_locked(cx) || self.file().as_ref() == Some(&file) {
+            return;
+        }
+        if self.is_changed(cx) {
+            let text = "Send or discard your changes before choosing another model.";
+            return self.inform(text, cx);
+        }
+        self.while_off(
+            window,
+            cx,
+            move || {
+                card.select_model(&file)?;
+                Saved::read(&card)
+            },
+            |this, read, cx| match read {
+                Ok(saved) => this.load(saved, cx),
+                Err(error) => this.problem(format!("The model can't be opened: {error}"), cx),
+            },
+        );
+    }
+
+    /// Asks before losing changes that are not on the opened card. The answer
+    /// is `None` if there is nothing to ask.
+    fn ask_to_lose(
+        &self,
+        question: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl Future<Output = bool> + use<>> {
+        let unsaved = self
+            .open
+            .as_ref()
+            .is_some_and(|open| self.differs_from_card(cx) || open.is_unsaved());
+        if !unsaved {
+            return None;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            question,
+            Some("Unsaved mixes will be lost."),
+            &["Lose changes", "Cancel"],
+            cx,
+        );
+        Some(async move { answer.await == Ok(0) })
+    }
+
+    /// Whether the window can close now. If not, this asks first.
+    pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Let a save finish. Nothing else would be lost.
+        if self.busy.is_some() {
+            return false;
+        }
+        let Some(answer) = self.ask_to_lose("Close without saving?", window, cx) else {
+            return true;
+        };
+        cx.spawn_in(window, async move |_, cx| {
+            if answer.await {
+                let _ = cx.update(|window, _| window.remove_window());
+            }
+        })
+        .detach();
+        false
+    }
+
+    /// Lets someone choose a card's folder, and runs the radio on a copy of it.
+    fn choose_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = self.ask_to_lose("Open another card without saving?", window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(answer) = answer
+                && !answer.await
+            {
+                return;
+            }
+            let chosen = cx.update(|_, cx| {
+                cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("Open card".into()),
+                })
+            });
+            let Ok(chosen) = chosen else { return };
+            let folder = match chosen.await {
+                Ok(Ok(Some(folders))) => folders.into_iter().next(),
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.problem(format!("The folder can't be chosen: {error}"), cx);
+                    });
+                    None
+                }
+                _ => None,
+            };
+            if let Some(folder) = folder {
+                let _ = this.update_in(cx, |this, window, cx| this.open_card(folder, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Opens a card once the radio has finished starting.
+    pub fn open_when_ready(
+        &mut self,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            while matches!(this.read_with(cx, |this, cx| this.is_locked(cx)), Ok(true)) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+            }
+            let _ = this.update_in(cx, |this, window, cx| this.open_card(folder, window, cx));
+        })
+        .detach();
+    }
+
+    fn open_card(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_locked(cx) {
+            return;
+        }
+        // The radio keeps running until the card has been read.
+        self.busy = Some(cx.spawn_in(window, async move |this, cx| {
+            let opened = cx
                 .background_executor()
-                .spawn(async move { session::send(&card, &saved, &edited, overwrite) })
+                .spawn(async move { OpenCard::open(&folder) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.sending = None;
-                this.radio.update(cx, |radio, cx| radio.start(window, cx));
-                match sent {
-                    Sent::Done { saved, selected } => {
-                        this.load(saved, cx);
-                        this.notice = Some(Notice::Info(if selected {
-                            "Sent. The radio restarted with your changes.".into()
-                        } else {
-                            "Saved, but the radio has another model selected.".into()
-                        }));
+                this.busy = None;
+                match opened {
+                    Ok(open) => this.insert_card(open, window, cx),
+                    Err(error) => this.problem(error, cx),
+                }
+            });
+        }));
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn insert_card(&mut self, open: OpenCard, window: &mut Window, cx: &mut Context<Self>) {
+        let card = SdCard::new(open.copy());
+        let read = card.clone();
+        self.while_off(
+            window,
+            cx,
+            move || Saved::read(&read),
+            move |this, read, cx| {
+                this.radio
+                    .update(cx, |radio, _| radio.set_card(open.copy().into()));
+                this._watch = Self::watch(Some(card.clone()), cx);
+                this.card = Some(card);
+                // The radio is off, so the old copy can go.
+                this.open = Some(open);
+                match read {
+                    Ok(saved) => this.load(saved, cx),
+                    Err(error) => this.problem(format!("The model can't be opened: {error}"), cx),
+                }
+            },
+        );
+    }
+
+    /// The file name of the model in the table.
+    fn file(&self) -> Option<String> {
+        let name = self.saved.as_ref()?.path.file_name()?;
+        Some(name.to_string_lossy().into_owned())
+    }
+
+    fn differs_from_card(&self, cx: &App) -> bool {
+        let model = &self.table.read(cx).delegate().model;
+        matches!((&self.open, self.file()), (Some(open), Some(file)) if open.differs(&file, model))
+    }
+
+    fn can_save(&self, cx: &App) -> CanSave {
+        let (Some(open), Some(file)) = (&self.open, self.file()) else {
+            return CanSave::NoChanges;
+        };
+        match open.read_only(&file) {
+            Some(reason) => CanSave::No(reason),
+            None if self.differs_from_card(cx) => CanSave::Yes,
+            None => CanSave::NoChanges,
+        }
+    }
+
+    /// Saves the mixes in the table to the opened card, sent or not.
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let (Some(open), Some(file)) = (&self.open, self.file()) else {
+            return;
+        };
+        let Some(base) = open.model(&file).cloned() else {
+            return;
+        };
+        let edited = self.table.read(cx).delegate().model.clone();
+        let (folder, name) = (open.folder().to_owned(), file.clone());
+        let overwrite = self.card_conflict;
+        self.notice = None;
+        self.busy = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { card::save(&folder, &name, &base, &edited, overwrite) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                this.card_conflict = result == Err(NotSaved::Changed);
+                match result {
+                    Ok(model) => {
+                        if let Some(open) = &mut this.open {
+                            open.saved(file, model);
+                        }
+                        this.inform(
+                            "Saved to the card. The old file is in BACKUP/companion-rs.",
+                            cx,
+                        );
                     }
-                    Sent::Conflict => this.warn_of_conflict(cx),
-                    Sent::Failed(error) => {
-                        this.notice = Some(Notice::Problem(format!("Not sent: {error}")));
+                    Err(NotSaved::Changed) => this.problem(
+                        "This model's mixes have changed on the card since you opened it. \
+                         Open the card again to see them, or overwrite them.",
+                        cx,
+                    ),
+                    Err(NotSaved::Failed(error)) => {
+                        this.problem(format!("Not saved: {error}"), cx);
                     }
                 }
-                cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    /// Whether the mixes and the card have to be left alone for now.
+    fn is_locked(&self, cx: &App) -> bool {
+        self.busy.is_some() || self.radio.read(cx).is_busy()
     }
 
     fn selected(&self, cx: &App) -> Option<usize> {
@@ -629,26 +932,92 @@ impl MixesView {
         });
     }
 
-    /// The model's name and file, and whether it has unsent changes.
-    fn subtitle(&self, cx: &App) -> String {
-        match &self.saved {
-            None if self.card.is_none() => "The simulated SD card can't be opened".into(),
-            None => "Waiting for the radio…".into(),
-            Some(saved) => {
-                let name = saved.model.name();
-                if self.is_changed(cx) {
-                    format!("{name}, not sent yet")
-                } else {
-                    let file = saved.path.file_name().unwrap_or_default();
-                    format!("{name} ({})", file.display())
-                }
-            }
+    /// What still has to happen to the mixes in the table.
+    fn subtitle(&self, cx: &App) -> &'static str {
+        match (&self.saved, self.is_changed(cx), self.differs_from_card(cx)) {
+            (None, ..) if self.card.is_none() => "The simulated SD card can't be opened",
+            (None, ..) => "Waiting for the radio…",
+            (_, true, true) => "Not sent or saved yet",
+            (_, true, false) => "Not sent yet",
+            (_, false, true) => "Not saved to the card yet",
+            (_, false, false) => "",
         }
+    }
+
+    /// The card's folder and model, and the ways to change them.
+    fn render_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locked = self.is_locked(cx);
+        let file = self.file();
+        let folder = match &self.open {
+            Some(open) => open.folder().display().to_string(),
+            None => "Practice card".into(),
+        };
+        let name = |model: &ModelFile| format!("{} ({})", model.name, model.file);
+        let current = self
+            .models
+            .iter()
+            .find(|model| Some(&model.file) == file.as_ref())
+            .map_or_else(|| "Model".into(), name);
+        let (models, this) = (self.models.clone(), cx.entity().downgrade());
+        h_flex()
+            .gap_2()
+            .child(
+                Button::new("open-card")
+                    .small()
+                    .label("Open card…")
+                    .disabled(locked)
+                    .on_click(cx.listener(|this, _, window, cx| this.choose_card(window, cx))),
+            )
+            .child(
+                Button::new("model")
+                    .small()
+                    .outline()
+                    .label(current)
+                    .dropdown_caret(true)
+                    .disabled(locked || models.is_empty())
+                    .dropdown_menu(move |menu, _, _| {
+                        let menu = menu.scrollable(true).max_h(px(420.));
+                        models.iter().fold(menu, |menu, model| {
+                            let (this, chosen) = (this.clone(), model.file.clone());
+                            menu.item(
+                                PopupMenuItem::new(name(model))
+                                    .checked(Some(&model.file) == file.as_ref())
+                                    .on_click(move |_, window, cx| {
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.choose_model(chosen.clone(), window, cx)
+                                        });
+                                    }),
+                            )
+                        })
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(folder),
+            )
+            .when(self.open.is_some(), |this| {
+                this.child(
+                    Button::new("save")
+                        .small()
+                        .label(if self.card_conflict {
+                            "Overwrite card"
+                        } else {
+                            "Save to card"
+                        })
+                        .disabled(self.busy.is_some() || !matches!(self.can_save(cx), CanSave::Yes))
+                        .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                )
+            })
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let changed = self.is_changed(cx);
-        let locked = self.saved.is_none() || self.sending.is_some();
+        let locked = self.saved.is_none() || self.busy.is_some();
         let count = self.table.read(cx).delegate().rows.len();
         h_flex()
             .gap_2()
@@ -709,14 +1078,19 @@ impl MixesView {
             (Some(error), _) => (error, true),
             (None, Some(Notice::Problem(text))) => (text.clone(), true),
             // New edits make "Sent" out of date.
-            (None, Some(Notice::Info(text))) if !self.is_changed(cx) => (text.clone(), false),
-            (None, _) => (
-                format!(
+            (None, Some(Notice::Info(text, model))) if *model == mixes.model => {
+                (text.clone(), false)
+            }
+            (None, _) => {
+                let help = format!(
                     "{} of {MAX_MIXES} mixes. Double-click a weight, offset or name to edit it.",
                     mixes.rows.len()
-                ),
-                false,
-            ),
+                );
+                match self.can_save(cx) {
+                    CanSave::No(reason) => (format!("{help} {reason}"), false),
+                    _ => (help, false),
+                }
+            }
         };
         div()
             .text_sm()
@@ -735,7 +1109,7 @@ impl Render for MixesView {
             .id("mixes")
             .key_context("Mixes")
             .on_action(cx.listener(|this, _: &EditCell, window, cx| {
-                if this.sending.is_some() {
+                if this.busy.is_some() {
                     return;
                 }
                 this.table.update(cx, |table, cx| {
@@ -753,6 +1127,7 @@ impl Render for MixesView {
             }))
             .size_full()
             .gap_3()
+            .child(self.render_card(cx))
             .child(self.render_toolbar(cx))
             .child(
                 div()
@@ -761,7 +1136,7 @@ impl Render for MixesView {
                     .min_h_0()
                     .child(DataTable::new(&self.table).stripe(true))
                     // Changes made while sending would be lost.
-                    .when(self.sending.is_some(), |this| {
+                    .when(self.busy.is_some(), |this| {
                         this.child(div().absolute().size_full().occlude())
                     }),
             )

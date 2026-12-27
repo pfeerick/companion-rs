@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod card;
 mod mixes;
 mod radio;
 mod session;
@@ -19,10 +20,19 @@ struct Companion {
 impl Companion {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let radio = cx.new(|cx| RadioView::new(window, cx));
-        Self {
-            mixes: cx.new(|cx| MixesView::new(radio.clone(), window, cx)),
-            radio,
+        let mixes = cx.new(|cx| MixesView::new(radio.clone(), window, cx));
+        let closing = mixes.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            closing
+                .update(cx, |mixes, cx| mixes.may_close(window, cx))
+                .unwrap_or(true)
+        });
+        if let Some(folder) = std::env::args_os().nth(1) {
+            mixes.update(cx, |mixes, cx| {
+                mixes.open_when_ready(folder.into(), window, cx);
+            });
         }
+        Self { mixes, radio }
     }
 }
 
@@ -57,7 +67,7 @@ fn main() {
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Companion (prototype)".into()),
+                title: Some("companion-rs".into()),
                 ..Default::default()
             }),
             ..Default::default()
