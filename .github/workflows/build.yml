@@ -1,7 +1,9 @@
 name: Build
 
-# Runs only when started by hand, to save build minutes.
 on:
+  pull_request:
+  push:
+    branches: [master]
   workflow_dispatch:
 
 permissions:

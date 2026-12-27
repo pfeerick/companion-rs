@@ -8,9 +8,12 @@ mod document;
 pub mod label;
 mod mix;
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
-pub use card::{Error, SdCard};
+pub use card::{Error, ModelFile, SdCard};
 pub use document::{Document, quote};
 pub use mix::{Amount, MAX_CHANNELS, MAX_MIXES, Mix, MixChange, Multiplex, NAME_LENGTH};
 
@@ -67,6 +70,13 @@ impl Model {
             .find(None, "header")
             .and_then(|header| self.document.find(Some(header), "name"))
             .map_or_else(String::new, |at| self.document.value(at))
+    }
+
+    /// The EdgeTX version that wrote the file, as major and minor numbers.
+    pub fn version(&self) -> Option<(u32, u32)> {
+        let version = self.document.value(self.document.find(None, "semver")?);
+        let mut numbers = version.split('.').map(|n| n.parse().ok());
+        Some((numbers.next()??, numbers.next()??))
     }
 
     fn mix_items(&self) -> Vec<Range<usize>> {
@@ -184,21 +194,14 @@ impl Model {
 
     /// What the mixes mean, however they are written.
     fn mix_values(&self) -> Vec<BTreeMap<String, String>> {
-        let canonical = |(key, value): (String, String)| {
-            let value = match key.as_str() {
-                "weight" | "offset" | "curve.value" => Amount::from_token(&value).raw(),
-                _ => value,
-            };
-            // The firmware leaves out settings that have no effect. One that is
-            // missing reads as zero.
-            let default = matches!(value.as_str(), "" | "0" | "NONE" | "ADD" | "000000000");
-            (!default).then_some((key, value))
-        };
         self.mix_items()
             .iter()
             .map(|item| {
                 let values = self.document.flatten(item);
-                values.into_iter().filter_map(canonical).collect()
+                values
+                    .into_iter()
+                    .filter_map(|(key, value)| Some((key.clone(), meaning(&key, value)?)))
+                    .collect()
             })
             .collect()
     }
@@ -234,6 +237,68 @@ impl Model {
                 self.document.replace_section(at, &text);
             }
             (None, None) => {}
+        }
+    }
+
+    /// Changes this model's mixes to match those of `other`, a copy of this
+    /// model that the radio may have written again in its own way. Mixes that
+    /// mean the same stay exactly as they are.
+    pub fn update_mixes(&mut self, other: &Self) {
+        let theirs = other.mix_items();
+        let (Some(list), false) = (self.document.find(None, MIXES), theirs.is_empty()) else {
+            return self.take_mixes(other);
+        };
+        let (old, new) = (self.mix_values(), other.mix_values());
+        // From the end, so that places further up stay the same.
+        for (gone, came) in changes(&old, &new).into_iter().rev() {
+            let kept = gone.len().min(came.len());
+            for index in (gone.start + kept..gone.end).rev() {
+                self.document.remove_item(list, index);
+            }
+            for index in (came.start + kept..came.end).rev() {
+                let item = theirs[index].clone();
+                self.document
+                    .copy_item(list, gone.start + kept, &other.document, item);
+            }
+            for index in 0..kept {
+                let item = &theirs[came.start + index];
+                self.update_mix(gone.start + index, other, item, list);
+            }
+        }
+    }
+
+    /// Makes one mix mean the same as `item` of `other`.
+    fn update_mix(&mut self, index: usize, other: &Self, item: &Range<usize>, list: usize) {
+        let lines = |document: &Document, item: &Range<usize>| -> BTreeMap<String, usize> {
+            document.paths(item).into_iter().collect()
+        };
+        let ours = lines(&self.document, &self.document.items(list)[index]);
+        let theirs = lines(&other.document, item);
+        let differs = |key: &&String| {
+            let value = |document: &Document, lines: &BTreeMap<String, usize>| {
+                let at = *lines.get(*key)?;
+                meaning(key, document.value(at))
+            };
+            value(&self.document, &ours) != value(&other.document, &theirs)
+        };
+        let keys: BTreeSet<&String> = ours.keys().chain(theirs.keys()).collect();
+        let changed: Option<Vec<(usize, usize)>> = keys
+            .into_iter()
+            .filter(differs)
+            .map(|key| Some((*ours.get(key)?, *theirs.get(key)?)))
+            .collect();
+        match changed {
+            Some(changed) => {
+                for (at, from) in changed {
+                    self.document.set_value(at, other.document.raw(from));
+                }
+            }
+            // One of them lacks a setting.
+            None => {
+                self.document
+                    .copy_item(list, index, &other.document, item.clone());
+                self.document.remove_item(list, index + 1);
+            }
         }
     }
 
@@ -326,6 +391,54 @@ impl Model {
             .chain(off)
             .collect()
     }
+}
+
+/// What a mix's setting means, however it is written. `None` if it has no
+/// effect: the firmware leaves out some of those, and one that is missing reads
+/// as zero.
+fn meaning(key: &str, value: String) -> Option<String> {
+    let value = match key {
+        "weight" | "offset" | "curve.value" => Amount::from_token(&value).raw(),
+        _ => value,
+    };
+    let default = matches!(value.as_str(), "" | "0" | "NONE" | "ADD" | "000000000");
+    (!default).then_some(value)
+}
+
+/// The parts that differ between two lists, as ranges in each.
+fn changes<T: PartialEq>(old: &[T], new: &[T]) -> Vec<(Range<usize>, Range<usize>)> {
+    // How many entries the rest of the lists have in common, in order.
+    let mut common = vec![vec![0; new.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            common[i][j] = if old[i] == new[j] {
+                common[i + 1][j + 1] + 1
+            } else {
+                common[i + 1][j].max(common[i][j + 1])
+            };
+        }
+    }
+    let mut changes = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        let start = (i, j);
+        while i < old.len() || j < new.len() {
+            if i < old.len() && j < new.len() && old[i] == new[j] {
+                break;
+            }
+            if j == new.len() || (i < old.len() && common[i + 1][j] >= common[i][j + 1]) {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        if start != (i, j) {
+            changes.push((start.0..i, start.1..j));
+        }
+        i += 1;
+        j += 1;
+    }
+    changes
 }
 
 /// Where a mix for `channel` belongs.

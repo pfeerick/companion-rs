@@ -266,3 +266,105 @@ fn offers_heli_and_trainer_sources_only_when_set_up() {
         assert!(!offered("", source), "{source}");
     }
 }
+
+/// Edits both the values and the number of mixes, as someone might.
+fn edit(model: &mut Model) {
+    model.change_mix(1, MixChange::Weight(Amount::Percent(-37)));
+    model.remove_mix(3);
+    model.set_mix_channel(0, 9);
+    let new = model.add_mix(6, None);
+    model.change_mix(new, MixChange::Name("New".into()));
+}
+
+#[test]
+fn saving_leaves_mixes_that_did_not_change() {
+    for (name, text) in models() {
+        for (_, other) in models() {
+            // Whatever the two layouts are, the mixes end up the same.
+            let mut model = Model::parse(&text);
+            let other = Model::parse(&other);
+            model.update_mixes(&other);
+            assert!(model.same_mixes(&other), "{name}");
+            assert_eq!(model.mixes(), other.mixes(), "{name}");
+            assert_eq!(model.inputs(), Model::parse(&text).inputs(), "{name}");
+            let ending = if text.contains('\r') { "\r\n" } else { "\n" };
+            let new = model.to_string();
+            assert!(new.split_inclusive('\n').all(|l| l.ends_with(ending)));
+            assert_eq!(new.contains("\r\n"), text.contains("\r\n"), "{name}");
+        }
+        let mut model = Model::parse(&text);
+        model.update_mixes(&Model::parse(&text));
+        assert_eq!(model.to_string(), text, "{name}");
+    }
+
+    // The radio wrote its own version of the file, which was then edited.
+    let text = file("companion-glider.yml");
+    let mut edited = Model::parse(&file("firmware-glider.yml"));
+    let mut model = Model::parse(&text);
+    model.update_mixes(&edited);
+    assert_eq!(model.to_string(), text);
+    edited.change_mix(4, MixChange::Weight(Amount::Percent(12)));
+    model.update_mixes(&edited);
+    let new = model.to_string();
+    let (removed, added) = difference(&text, &new);
+    assert_eq!((removed.len(), added), (1, vec!["    weight: 12\n"]));
+    edit(&mut edited);
+    model.update_mixes(&edited);
+    assert!(model.same_mixes(&edited));
+}
+
+#[test]
+fn lists_and_selects_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let card = SdCard::new(dir.path());
+    assert!(card.models().is_err());
+    assert_eq!(card.board(), None);
+    for folder in ["RADIO", "MODELS"] {
+        std::fs::create_dir(dir.path().join(folder)).unwrap();
+    }
+    for (file, text) in [
+        ("model10.yml", "header:\n  name: Ten\n"),
+        ("model2.yml", "header:\n  name: Two\n"),
+        ("model1.yml", "header:\n  name: \"\"\n"),
+        ("labels.yml", "Labels:\n"),
+        ("._model1.yml", "x"),
+        ("notes.txt", "x"),
+    ] {
+        std::fs::write(card.model_path(file), text).unwrap();
+    }
+    let models = card.models().unwrap();
+    let names: Vec<_> = models.iter().map(|m| (&*m.file, &*m.name)).collect();
+    assert_eq!(
+        names,
+        [
+            ("model1.yml", "model1.yml"),
+            ("model2.yml", "Two"),
+            ("model10.yml", "Ten")
+        ]
+    );
+
+    let settings = dir.path().join("RADIO/radio.yml");
+    let text = file("firmware-radio.yml");
+    std::fs::write(&settings, &text).unwrap();
+    assert_eq!(card.board().as_deref(), Some("tx16s"));
+    card.select_model("model10.yml").unwrap();
+    assert_eq!(
+        card.current_model().unwrap(),
+        card.model_path("model10.yml")
+    );
+    let new = std::fs::read_to_string(&settings).unwrap();
+    assert!(!new.contains("checksum"));
+    assert_eq!(new.lines().count() + 1, text.lines().count());
+}
+
+#[test]
+fn reads_the_version() {
+    for (text, version) in [
+        ("semver: 2.10.4\n", Some((2, 10))),
+        ("semver: 3.1.0\r\n", Some((3, 1))),
+        ("semver: x\n", None),
+        ("", None),
+    ] {
+        assert_eq!(Model::parse(text).version(), version, "{text}");
+    }
+}
