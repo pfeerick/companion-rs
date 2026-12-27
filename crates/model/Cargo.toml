@@ -1,0 +1,13 @@
+[package]
+name = "model"
+description = "Reads and writes EdgeTX model files without losing anything"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,3 @@
+*.patch -text
+*.wasm binary
+crates/model/tests/files/*.yml -text

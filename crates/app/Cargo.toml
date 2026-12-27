@@ -1,0 +1,16 @@
+[package]
+name = "companion"
+description = "EdgeTX Companion prototype"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui-kit = "1.1"
+image = { version = "0.25", default-features = false }
+model.workspace = true
+simulator.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
