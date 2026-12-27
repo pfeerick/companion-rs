@@ -1,6 +1,8 @@
 //! Readable labels for the names that model files use for sources and switches.
 //! Anything unknown is shown as the file has it.
 
+use std::collections::BTreeMap;
+
 /// The TX16S's knobs and sliders, as the radio labels them.
 const CONTROLS: [(&str, &str); 5] = [
     ("P1", "S1"),
@@ -10,6 +12,9 @@ const CONTROLS: [(&str, &str); 5] = [
     ("SL2", "RS"),
 ];
 const TRIMS: [&str; 4] = ["Rud", "Ele", "Thr", "Ail"];
+
+/// How files write that there is no source or switch.
+pub(crate) const NONE: &str = "NONE";
 
 /// `name(3)` as 3.
 fn argument(token: &str, name: &str) -> Option<u32> {
@@ -63,8 +68,22 @@ pub fn source(token: &str, inputs: &[(u32, String)]) -> String {
         }
     }
     match token {
-        "NONE" => "---".into(),
+        NONE => "---".into(),
         _ => token.into(),
+    }
+}
+
+/// `number` counts from 1 and is negative for an inverted curve. `names` has
+/// the names of the curves that have one.
+pub fn curve(number: i32, names: &BTreeMap<i32, String>) -> String {
+    if number == 0 {
+        return "---".into();
+    }
+    let sign = if number < 0 { "!" } else { "" };
+    let number = number.abs();
+    match names.get(&number) {
+        Some(name) => format!("{sign}CV{number} {name}"),
+        None => format!("{sign}CV{number}"),
     }
 }
 
@@ -72,7 +91,7 @@ pub fn switch(token: &str) -> String {
     if let Some(token) = token.strip_prefix('!') {
         return format!("!{}", switch(token));
     }
-    if token == "NONE" || token.is_empty() {
+    if token == NONE || token.is_empty() {
         return "---".into();
     }
     if let Some(n) = number(token, "L") {
@@ -115,6 +134,11 @@ mod tests {
         ] {
             assert_eq!(source(token, &inputs), label);
         }
+        let names = BTreeMap::from([(2, "Fla".to_owned())]);
+        assert_eq!(
+            [0, 1, -2].map(|n| curve(n, &names)),
+            ["---", "CV1", "!CV2 Fla"]
+        );
         for (token, label) in [
             ("SA0", "SA↑"),
             ("!SH2", "!SH↓"),

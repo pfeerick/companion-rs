@@ -5,20 +5,27 @@
 
 mod card;
 mod document;
+mod input;
 pub mod label;
 mod mix;
+mod output;
+mod part;
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-};
+use std::{collections::BTreeMap, ops::Range};
 
 pub use card::{Error, ModelFile, SdCard};
 pub use document::{Document, quote};
-pub use mix::{Amount, MAX_CHANNELS, MAX_MIXES, Mix, MixChange, Multiplex, NAME_LENGTH};
+pub use input::{
+    Curve, INPUT_LIMIT, INPUT_NAME_LENGTH, InputChange, InputLine, MAX_INPUT_LINES, MAX_INPUTS,
+    Side, Trim,
+};
+pub use mix::{Amount, MAX_CHANNELS, MAX_MIXES, MIX_LIMIT, Mix, MixChange, Multiplex, NAME_LENGTH};
+pub use output::{Limit, MAX_CURVES, Output, OutputChange, parse_center};
+pub use part::{Conflict, Part};
 
 const MIXES: &str = "mixData";
-/// The entries that follow the mixes in a file, for adding a missing list.
+/// The entries that follow the input lines in a file.
+const AFTER_LINES: [&str; 4] = ["curves", "points", "logicalSw", "thrTraceSrc"];
 const AFTER_MIXES: [&str; 6] = [
     "limitData",
     "expoData",
@@ -43,9 +50,20 @@ pub const SWITCHES: [(&str, bool); 8] = [
     ("SH", false),
 ];
 
-/// The mixes changed in the file as well as in the editor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Conflict;
+/// A list of mixes or input lines, sorted by channel or input.
+struct Lines {
+    list: &'static str,
+    /// The setting with the channel or input, which counts from 0.
+    number: &'static str,
+    /// The entries that follow the list in a file, for adding a missing one.
+    followers: &'static [&'static str],
+}
+
+const MIX_LINES: Lines = Lines {
+    list: MIXES,
+    number: "destCh",
+    followers: &AFTER_MIXES,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
@@ -79,9 +97,10 @@ impl Model {
         Some((numbers.next()??, numbers.next()??))
     }
 
-    fn mix_items(&self) -> Vec<Range<usize>> {
+    /// The lines of each item in a list at the top level.
+    fn items(&self, list: &str) -> Vec<Range<usize>> {
         self.document
-            .find(None, MIXES)
+            .find(None, list)
             .map_or_else(Vec::new, |at| self.document.items(at))
     }
 
@@ -103,13 +122,13 @@ impl Model {
                 name: value("name"),
             }
         };
-        self.mix_items().iter().map(read).collect()
+        self.items(MIXES).iter().map(read).collect()
     }
 
     /// Changes one setting of the mix at `index`. Its other settings, known or
     /// not, stay as they are.
     pub fn change_mix(&mut self, index: usize, change: MixChange) {
-        let items = self.mix_items();
+        let items = self.items(MIXES);
         let Some(item) = items.get(index) else {
             return;
         };
@@ -127,11 +146,6 @@ impl Model {
     /// Adds a mix after the last one of its channel, or after `after` if that
     /// is on the same channel. Returns where it went.
     pub fn add_mix(&mut self, channel: u8, after: Option<usize>) -> usize {
-        let mixes = self.mixes();
-        let index = match after {
-            Some(after) if mixes.get(after).is_some_and(|m| m.channel == channel) => after + 1,
-            _ => place(&mixes, channel),
-        };
         // The stick that usually drives the channel, as the firmware picks one.
         let source = STICKS
             .get(usize::from(channel) - 1)
@@ -155,35 +169,77 @@ impl Model {
             ("speedDown", "0".into()),
             ("name", quote("")),
         ];
-        let list = self
-            .document
-            .find(None, MIXES)
-            .unwrap_or_else(|| self.document.insert_top(MIXES, &AFTER_MIXES));
-        self.document.insert_item(list, index, &entries);
-        index
+        self.add_line(&MIX_LINES, channel, after, &entries)
     }
 
-    /// Moves a mix to another channel. The firmware needs mixes in channel
-    /// order, so this changes its place too. Returns the new one.
+    /// Moves a mix to another channel, and so to its place in the list. Returns
+    /// the new place.
     pub fn set_mix_channel(&mut self, index: usize, channel: u8) -> usize {
-        let mut mixes = self.mixes();
-        let Some(list) = self.document.find(None, MIXES) else {
-            return index;
-        };
-        if index >= mixes.len() || mixes[index].channel == channel {
-            return index;
-        }
-        mixes.remove(index);
-        let to = place(&mixes, channel);
-        self.document.move_item(list, index, to);
-        let item = &self.document.items(list)[to];
-        self.document
-            .set_in_item(item, "destCh", &(channel - 1).to_string());
-        to
+        self.set_line_number(&MIX_LINES, index, channel)
     }
 
     pub fn remove_mix(&mut self, index: usize) {
-        if let Some(list) = self.document.find(None, MIXES) {
+        self.remove_line(&MIX_LINES, index);
+    }
+
+    /// The channel or input of every line, from 1.
+    fn line_numbers(&self, lines: &Lines) -> Vec<u8> {
+        let read = |item: &Range<usize>| {
+            let at = self.document.find_in_item(item, lines.number)?;
+            self.document.value(at).parse::<u8>().ok()
+        };
+        let items = self.items(lines.list);
+        items
+            .iter()
+            .map(|item| read(item).unwrap_or(0).saturating_add(1))
+            .collect()
+    }
+
+    fn line_number(&self, lines: &Lines, index: usize) -> Option<u8> {
+        self.line_numbers(lines).get(index).copied()
+    }
+
+    fn add_line(
+        &mut self,
+        lines: &Lines,
+        number: u8,
+        after: Option<usize>,
+        entries: &[(&str, String)],
+    ) -> usize {
+        let numbers = self.line_numbers(lines);
+        let index = match after {
+            Some(after) if numbers.get(after) == Some(&number) => after + 1,
+            _ => place(&numbers, number),
+        };
+        let list = self
+            .document
+            .find(None, lines.list)
+            .unwrap_or_else(|| self.document.insert_top(lines.list, lines.followers));
+        self.document.insert_item(list, index, entries);
+        index
+    }
+
+    /// The firmware needs lines in the order of their numbers, so a new number
+    /// changes a line's place too.
+    fn set_line_number(&mut self, lines: &Lines, index: usize, number: u8) -> usize {
+        let mut numbers = self.line_numbers(lines);
+        let Some(list) = self.document.find(None, lines.list) else {
+            return index;
+        };
+        if numbers.get(index).is_none_or(|&old| old == number) {
+            return index;
+        }
+        numbers.remove(index);
+        let to = place(&numbers, number);
+        self.document.move_item(list, index, to);
+        let item = &self.document.items(list)[to];
+        self.document
+            .set_in_item(item, lines.number, &(number - 1).to_string());
+        to
+    }
+
+    fn remove_line(&mut self, lines: &Lines, index: usize) {
+        if let Some(list) = self.document.find(None, lines.list) {
             self.document.remove_item(list, index);
             // The firmware leaves out empty lists.
             if self.document.items(list).is_empty() {
@@ -192,124 +248,21 @@ impl Model {
         }
     }
 
-    /// What the mixes mean, however they are written.
-    fn mix_values(&self) -> Vec<BTreeMap<String, String>> {
-        self.mix_items()
-            .iter()
-            .map(|item| {
-                let values = self.document.flatten(item);
-                values
-                    .into_iter()
-                    .filter_map(|(key, value)| Some((key.clone(), meaning(&key, value)?)))
-                    .collect()
-            })
-            .collect()
-    }
-
-    pub fn same_mixes(&self, other: &Self) -> bool {
-        self.mix_values() == other.mix_values()
-    }
-
-    /// Puts the mixes of `edited` into this model, which has been read from the
-    /// file again, and keeps everything else. `base` is the model that `edited`
-    /// started from; if the file's mixes are no longer the same, nothing
-    /// changes.
-    pub fn merge_mixes(&mut self, base: &Self, edited: &Self) -> Result<(), Conflict> {
-        if !self.same_mixes(base) {
-            return Err(Conflict);
-        }
-        self.take_mixes(edited);
-        Ok(())
-    }
-
-    /// Replaces this model's mixes with those of `other`.
-    pub fn take_mixes(&mut self, other: &Self) {
-        let ours = self.document.find(None, MIXES);
-        let theirs = other
-            .document
-            .find(None, MIXES)
-            .map(|at| other.document.section(at));
-        match (ours, theirs) {
-            (Some(at), Some(text)) => self.document.replace_section(at, &text),
-            (Some(at), None) => self.document.remove_section(at),
-            (None, Some(text)) => {
-                let at = self.document.insert_top(MIXES, &AFTER_MIXES);
-                self.document.replace_section(at, &text);
-            }
-            (None, None) => {}
-        }
-    }
-
-    /// Changes this model's mixes to match those of `other`, a copy of this
-    /// model that the radio may have written again in its own way. Mixes that
-    /// mean the same stay exactly as they are.
-    pub fn update_mixes(&mut self, other: &Self) {
-        let theirs = other.mix_items();
-        let (Some(list), false) = (self.document.find(None, MIXES), theirs.is_empty()) else {
-            return self.take_mixes(other);
-        };
-        let (old, new) = (self.mix_values(), other.mix_values());
-        // From the end, so that places further up stay the same.
-        for (gone, came) in changes(&old, &new).into_iter().rev() {
-            let kept = gone.len().min(came.len());
-            for index in (gone.start + kept..gone.end).rev() {
-                self.document.remove_item(list, index);
-            }
-            for index in (came.start + kept..came.end).rev() {
-                let item = theirs[index].clone();
-                self.document
-                    .copy_item(list, gone.start + kept, &other.document, item);
-            }
-            for index in 0..kept {
-                let item = &theirs[came.start + index];
-                self.update_mix(gone.start + index, other, item, list);
-            }
-        }
-    }
-
-    /// Makes one mix mean the same as `item` of `other`.
-    fn update_mix(&mut self, index: usize, other: &Self, item: &Range<usize>, list: usize) {
-        let lines = |document: &Document, item: &Range<usize>| -> BTreeMap<String, usize> {
-            document.paths(item).into_iter().collect()
-        };
-        let ours = lines(&self.document, &self.document.items(list)[index]);
-        let theirs = lines(&other.document, item);
-        let differs = |key: &&String| {
-            let value = |document: &Document, lines: &BTreeMap<String, usize>| {
-                let at = *lines.get(*key)?;
-                meaning(key, document.value(at))
-            };
-            value(&self.document, &ours) != value(&other.document, &theirs)
-        };
-        let keys: BTreeSet<&String> = ours.keys().chain(theirs.keys()).collect();
-        let changed: Option<Vec<(usize, usize)>> = keys
-            .into_iter()
-            .filter(differs)
-            .map(|key| Some((*ours.get(key)?, *theirs.get(key)?)))
-            .collect();
-        match changed {
-            Some(changed) => {
-                for (at, from) in changed {
-                    self.document.set_value(at, other.document.raw(from));
-                }
-            }
-            // One of them lacks a setting.
-            None => {
-                self.document
-                    .copy_item(list, index, &other.document, item.clone());
-                self.document.remove_item(list, index + 1);
-            }
-        }
-    }
-
     fn numbered(&self, list: &str) -> Vec<(u32, usize)> {
-        let Some(list) = self.document.find(None, list) else {
-            return Vec::new();
-        };
         self.document
-            .children(list)
-            .filter_map(|(at, key)| Some((key.parse().ok()?, at)))
-            .collect()
+            .find(None, list)
+            .map_or_else(Vec::new, |list| self.document.numbered(list))
+    }
+
+    /// Removes an entry from a numbered list, and the list too if it was the
+    /// last one.
+    fn remove_numbered(&mut self, list: &str, at: usize) {
+        self.document.remove_section(at);
+        if let Some(list) = self.document.find(None, list)
+            && self.document.children(list).next().is_none()
+        {
+            self.document.remove_section(list);
+        }
     }
 
     /// The model's inputs, numbered from 0, with their names.
@@ -344,7 +297,7 @@ impl Model {
         let heli = on("swashR", "type", "TYPE_NONE").then_some(1..=3);
         let trainer = on("trainerData", "mode", "OFF").then_some(0..TRAINER_CHANNELS);
         let fixed = STICKS.iter().chain(&CONTROLS).map(|&s| s.to_owned());
-        let trims = (1..=6).map(|n| format!("T{n}"));
+        let trims = (1..=input::TRIMS).map(|n| format!("T{n}"));
         let switches = SWITCHES.iter().map(|&(name, _)| name.to_owned());
         let logical = self
             .numbered("logicalSw")
@@ -365,7 +318,26 @@ impl Model {
             .collect()
     }
 
-    /// The switch positions to offer for a mix, as the file names them.
+    /// The sources to offer for an input: all but the inputs themselves.
+    pub fn input_sources(&self) -> Vec<String> {
+        let mut sources = self.sources();
+        sources.drain(..self.inputs().len());
+        sources
+    }
+
+    /// The names of the curves that have one, by number from 1.
+    pub fn curve_names(&self) -> BTreeMap<i32, String> {
+        let name = |(number, at): (u32, usize)| {
+            let name = self.document.value(self.document.find(Some(at), "name")?);
+            Some((number as i32 + 1, name)).filter(|(_, name)| !name.is_empty())
+        };
+        self.numbered("curves")
+            .into_iter()
+            .filter_map(name)
+            .collect()
+    }
+
+    /// The switch positions to offer for a mix or an input, as the file names them.
     pub fn switches(&self) -> Vec<String> {
         let positions = SWITCHES.iter().flat_map(|&(name, middle)| {
             [Some(0), middle.then_some(1), Some(2)]
@@ -393,58 +365,10 @@ impl Model {
     }
 }
 
-/// What a mix's setting means, however it is written. `None` if it has no
-/// effect: the firmware leaves out some of those, and one that is missing reads
-/// as zero.
-fn meaning(key: &str, value: String) -> Option<String> {
-    let value = match key {
-        "weight" | "offset" | "curve.value" => Amount::from_token(&value).raw(),
-        _ => value,
-    };
-    let default = matches!(value.as_str(), "" | "0" | "NONE" | "ADD" | "000000000");
-    (!default).then_some(value)
-}
-
-/// The parts that differ between two lists, as ranges in each.
-fn changes<T: PartialEq>(old: &[T], new: &[T]) -> Vec<(Range<usize>, Range<usize>)> {
-    // How many entries the rest of the lists have in common, in order.
-    let mut common = vec![vec![0; new.len() + 1]; old.len() + 1];
-    for i in (0..old.len()).rev() {
-        for j in (0..new.len()).rev() {
-            common[i][j] = if old[i] == new[j] {
-                common[i + 1][j + 1] + 1
-            } else {
-                common[i + 1][j].max(common[i][j + 1])
-            };
-        }
-    }
-    let mut changes = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < old.len() || j < new.len() {
-        let start = (i, j);
-        while i < old.len() || j < new.len() {
-            if i < old.len() && j < new.len() && old[i] == new[j] {
-                break;
-            }
-            if j == new.len() || (i < old.len() && common[i + 1][j] >= common[i][j + 1]) {
-                i += 1;
-            } else {
-                j += 1;
-            }
-        }
-        if start != (i, j) {
-            changes.push((start.0..i, start.1..j));
-        }
-        i += 1;
-        j += 1;
-    }
-    changes
-}
-
-/// Where a mix for `channel` belongs.
-fn place(mixes: &[Mix], channel: u8) -> usize {
-    mixes
+/// Where a line for `number` belongs among lines with these numbers.
+fn place(numbers: &[u8], number: u8) -> usize {
+    numbers
         .iter()
-        .rposition(|mix| mix.channel <= channel)
+        .rposition(|&other| other <= number)
         .map_or(0, |last| last + 1)
 }

@@ -32,7 +32,7 @@ pub struct OpenCard {
 /// Why a model was not saved.
 #[derive(Debug, PartialEq)]
 pub enum NotSaved {
-    /// The mixes on the card are no longer the ones we read.
+    /// The model on the card is no longer the one we read.
     Changed,
     Failed(String),
 }
@@ -150,15 +150,15 @@ impl OpenCard {
         }
     }
 
-    /// Whether a version of a model has mixes that are not on the card.
+    /// Whether a version of a model has changes that are not on the card.
     pub fn differs(&self, file: &str, model: &Model) -> bool {
         self.read_only(file).is_none()
             && self
                 .model(file)
-                .is_some_and(|saved| !saved.same_mixes(model))
+                .is_some_and(|saved| !saved.same_parts(model))
     }
 
-    /// Whether any model in the copy has mixes that are not on the card.
+    /// Whether any model in the copy has changes that are not on the card.
     pub fn is_unsaved(&self) -> bool {
         let card = SdCard::new(self.copy());
         self.models.keys().any(|file| {
@@ -172,7 +172,7 @@ impl OpenCard {
     }
 }
 
-/// Saves the mixes of `edited` to a card, and keeps a copy of the old file.
+/// Saves the changes in `edited` to a card, and keeps a copy of the old file.
 /// `base` is the model as we last knew it. Returns what is on the card now.
 pub fn save(
     folder: &Path,
@@ -184,12 +184,12 @@ pub fn save(
     let failed = |error: model::Error| NotSaved::Failed(error.to_string());
     let path = SdCard::new(folder).model_path(file);
     let mut model = SdCard::read_model(&path).map_err(failed)?;
-    if !overwrite && !model.same_mixes(base) {
+    if !overwrite && !model.same_parts(base) {
         return Err(NotSaved::Changed);
     }
     back_up(folder, file, &model)
         .map_err(|e| NotSaved::Failed(format!("the old file could not be backed up: {e}")))?;
-    model.update_mixes(edited);
+    model.update(edited);
     SdCard::write_model(&path, &model).map_err(failed)?;
     Ok(model)
 }
@@ -272,7 +272,7 @@ mod tests {
         let save = |overwrite| save(folder.path(), file, &saved, &edited, overwrite);
         assert_eq!(save(false), Err(NotSaved::Changed));
         assert_eq!(on_card("MODELS/model2.yml"), theirs);
-        assert!(save(true).unwrap().same_mixes(&edited));
+        assert!(save(true).unwrap().same_parts(&edited));
         assert_eq!(on_card("BACKUP/companion-rs/model2-2.yml"), theirs);
         assert_eq!(on_card("MODELS/model1.yml"), MODEL);
     }

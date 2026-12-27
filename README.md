@@ -9,15 +9,15 @@ EdgeTX project.
 > build combines GPLv2 code from EdgeTX with Apache 2.0 crates such as GPUI. The
 > FSF considers those licences incompatible. See [Licence](#licence).
 
-The app runs the real TX16S firmware in a simulator, next to a table of the
-selected model's mixes. **Send to radio** saves your edits to the simulated SD
-card and restarts the radio with them. Mixes changed on the radio show up in the
-table.
+The app runs the real TX16S firmware in a simulator, next to tables of the
+selected model's inputs, mixes and outputs. **Send to radio** saves your edits to
+the simulated SD card and restarts the radio with them. Changes made on the radio
+show up in the tables.
 
 **Open card…** opens the folder of a radio's SD card. The simulator runs on a
 temporary copy of its models, settings, scripts and images, so your own files
-change only when you press **Save to card**. That saves the mixes of the model
-you are looking at, after putting a copy of the old file in
+change only when you press **Save to card**. That saves the inputs, mixes and
+outputs of the model you are looking at, after putting a copy of the old file in
 `BACKUP/companion-rs` on the card. Anything else you change on the simulated
 radio is lost when you close the app or open another card.
 
@@ -25,7 +25,8 @@ Cards from other radios open too, but can't be saved to: the TX16S firmware
 drops the switches and knobs it doesn't have. The same goes for models last
 saved by EdgeTX before version 2.12, which wrote some settings differently.
 
-Only mixes can be edited so far. The simulator has the radio's sticks, switches,
+Only inputs, mixes and outputs can be edited so far, and not yet their flight
+modes or the curves they use. The simulator has the radio's sticks, switches,
 knobs and sliders, but no trim buttons and no sound.
 
 ## Run it

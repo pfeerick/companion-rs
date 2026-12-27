@@ -2,7 +2,10 @@
 
 use std::path::Path;
 
-use model::{Amount, Conflict, Document, Mix, MixChange, Model, Multiplex, SdCard};
+use model::{
+    Amount, Conflict, Curve, Document, InputChange, InputLine, Limit, Mix, MixChange, Model,
+    Multiplex, Output, OutputChange, SdCard, Side, Trim,
+};
 
 fn files() -> Vec<(String, String)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files");
@@ -88,11 +91,179 @@ fn reads_a_mix() {
 }
 
 #[test]
-fn both_layouts_give_the_same_mixes() {
+fn both_layouts_give_the_same_parts() {
     let companion = Model::parse(&file("companion-glider.yml"));
     let firmware = Model::parse(&file("firmware-glider.yml"));
     assert_eq!(companion.mixes().len(), 34);
-    assert!(companion.same_mixes(&firmware));
+    assert!(companion.same_parts(&firmware));
+    assert_eq!(companion.input_lines(), firmware.input_lines());
+    assert_eq!(companion.outputs(), firmware.outputs());
+}
+
+#[test]
+fn reads_inputs_and_outputs() {
+    let model = Model::parse(&file("companion-glider.yml"));
+    let lines = model.input_lines();
+    assert_eq!(
+        lines[1],
+        InputLine {
+            input: 2,
+            source: "Ail".into(),
+            weight: Amount::Percent(100),
+            offset: Amount::Percent(0),
+            switch: "SD0".into(),
+            curve: Curve::Expo(Amount::Percent(20)),
+            side: Side::Both,
+            trim: Trim::Own,
+            name: String::new(),
+        }
+    );
+    assert_eq!(model.input_name(2), "Ail");
+    let outputs = model.outputs();
+    assert_eq!(outputs.len(), 32);
+    assert_eq!(
+        outputs[1],
+        Output {
+            name: "AilR".into(),
+            subtrim: Limit::Tenths(0),
+            min: Limit::Tenths(-1000),
+            max: Limit::Tenths(1050),
+            inverted: true,
+            curve: 0,
+            center: 1500,
+            symmetrical: false,
+        }
+    );
+    assert_eq!(model.output_limit(), 1500);
+}
+
+#[test]
+fn a_change_to_an_output_touches_one_line() {
+    let default = Model::parse("").outputs()[0].clone();
+    for (name, text) in models() {
+        let change = OutputChange::Min(Limit::Tenths(-1055));
+        for channel in 1..=32 {
+            let mut model = Model::parse(&text);
+            let mut expected = model.outputs();
+            let index = usize::from(channel) - 1;
+            let known = expected[index] != default;
+            expected[index].min = Limit::Tenths(-1055);
+            model.change_output(channel, change.clone());
+            assert_eq!(model.outputs(), expected, "{name} {channel}");
+            let new = model.to_string();
+            let (removed, added) = difference(&text, &new);
+            if known {
+                assert_eq!((removed.len(), added.len()), (1, 1), "{name}");
+                assert_eq!(added[0].trim(), "min: -55");
+            } else {
+                assert!(removed.len() <= 1, "{name}");
+            }
+            assert_eq!(model.mixes(), Model::parse(&text).mixes(), "{name}");
+            // Undoing it means the same as before.
+            model.change_output(channel, OutputChange::Min(Limit::Tenths(-1000)));
+            assert!(known || model.same_parts(&Model::parse(&text)), "{name}");
+        }
+    }
+}
+
+#[test]
+fn every_output_setting_can_change() {
+    let mut model = Model::parse("header:\n  name: x\n");
+    for change in [
+        OutputChange::Name("Flap".into()),
+        OutputChange::Subtrim(Limit::Tenths(-15)),
+        OutputChange::Max(Limit::Source("gv(0)".into())),
+        OutputChange::Inverted(true),
+        OutputChange::Curve(-3),
+        OutputChange::Center(1520),
+        OutputChange::Symmetrical(true),
+    ] {
+        model.change_output(5, change);
+    }
+    assert_eq!(
+        model.outputs()[4],
+        Output {
+            name: "Flap".into(),
+            subtrim: Limit::Tenths(-15),
+            min: Limit::Tenths(-1000),
+            max: Limit::Source("gv(0)".into()),
+            inverted: true,
+            curve: -3,
+            center: 1520,
+            symmetrical: true,
+        }
+    );
+}
+
+#[test]
+fn input_lines_can_change() {
+    let changes = [
+        InputChange::Source("SL1".into()),
+        InputChange::Weight(Amount::Percent(-50)),
+        InputChange::Offset(Amount::Source("gv(1)".into())),
+        InputChange::Switch("!SA0".into()),
+        InputChange::Curve(Curve::Custom(-2)),
+        InputChange::Side(Side::Negative),
+        InputChange::Trim(Trim::Other(5)),
+        InputChange::Name("Low".into()),
+    ];
+    let expected = |input| InputLine {
+        input,
+        source: "SL1".into(),
+        weight: Amount::Percent(-50),
+        offset: Amount::Source("gv(1)".into()),
+        switch: "!SA0".into(),
+        curve: Curve::Custom(-2),
+        side: Side::Negative,
+        trim: Trim::Other(5),
+        name: "Low".into(),
+    };
+    let bare = ("bare".to_owned(), "expoData:\n  - chn: 0\n".to_owned());
+    for (name, text) in models().into_iter().chain([bare]) {
+        let mut model = Model::parse(&text);
+        let others = model.input_lines()[1..].to_vec();
+        for change in &changes {
+            model.change_input(0, change.clone());
+        }
+        assert_eq!(model.input_lines()[0], expected(1), "{name}");
+        assert_eq!(model.input_lines()[1..], others, "{name}");
+    }
+}
+
+#[test]
+fn input_lines_come_and_go() {
+    for (name, text) in models() {
+        for input in [1, 3, 20] {
+            let mut model = Model::parse(&text);
+            let count = model.input_lines().len();
+            let at = model.add_input(input, None);
+            let lines = model.input_lines();
+            assert_eq!((lines.len(), lines[at].input), (count + 1, input), "{name}");
+            assert_eq!(lines[at].curve, Curve::Expo(Amount::Percent(0)), "{name}");
+            assert!(lines.is_sorted_by_key(|l| l.input), "{name}");
+            model.remove_input(at);
+            assert_eq!(model.to_string(), text, "{name}");
+        }
+        let mut model = Model::parse(&text);
+        let input_name = model.input_name(1);
+        assert!(!input_name.is_empty());
+        // Its only line takes the name along.
+        let to = model.set_input_number(0, 30);
+        assert_eq!(to, model.input_lines().len() - 1, "{name}");
+        assert_eq!(model.input_name(30), input_name, "{name}");
+        assert_eq!(model.input_name(1), "", "{name}");
+        model.set_input_name(30, "New");
+        assert_eq!(model.input_name(30), "New", "{name}");
+        while !model.input_lines().is_empty() {
+            model.remove_input(0);
+        }
+        let new = model.to_string();
+        assert!(
+            !new.contains("expoData") && !new.contains("inputNames"),
+            "{name}"
+        );
+        assert_eq!(model.mixes(), Model::parse(&text).mixes(), "{name}");
+    }
 }
 
 #[test]
@@ -192,7 +363,7 @@ fn merging_keeps_changes_made_elsewhere() {
 
     // The radio saved another setting meanwhile.
     let mut on_card = Model::parse(&text.replace("name: \"MODEL01\"", "name: \"Glider\""));
-    assert_eq!(on_card.merge_mixes(&base, &edited), Ok(()));
+    assert_eq!(on_card.merge(&base, &edited, false), Ok(()));
     assert_eq!(on_card.name(), "Glider");
     assert_eq!(on_card.mixes(), edited.mixes());
 
@@ -200,8 +371,17 @@ fn merging_keeps_changes_made_elsewhere() {
     let mut on_card = base.clone();
     on_card.change_mix(1, MixChange::Name("Radio".into()));
     let before = on_card.clone();
-    assert_eq!(on_card.merge_mixes(&base, &edited), Err(Conflict));
+    assert_eq!(on_card.merge(&base, &edited, false), Err(Conflict));
     assert_eq!(on_card, before);
+    assert_eq!(on_card.merge(&base, &edited, true), Ok(()));
+    assert_eq!(on_card.mixes(), edited.mixes());
+
+    // It changed another part.
+    let mut on_card = base.clone();
+    on_card.change_output(2, OutputChange::Inverted(true));
+    assert_eq!(on_card.merge(&base, &edited, false), Ok(()));
+    assert_eq!(on_card.mixes(), edited.mixes());
+    assert!(on_card.outputs()[1].inverted);
 }
 
 #[test]
@@ -212,7 +392,7 @@ fn layout_does_not_matter_when_comparing() {
     let firmware = Model::parse(
         "mixData: \r\n -\r\n   destCh: 0\r\n   weight: \"!gv(2)\"\r\n   srcRaw: \"I0\"\r\n   swtch: \"NONE\"\r\n",
     );
-    assert!(companion.same_mixes(&firmware));
+    assert!(companion.same_parts(&firmware));
 }
 
 #[test]
@@ -267,13 +447,19 @@ fn offers_heli_and_trainer_sources_only_when_set_up() {
     }
 }
 
-/// Edits both the values and the number of mixes, as someone might.
+/// Edits both the values and the number of lines, as someone might.
 fn edit(model: &mut Model) {
     model.change_mix(1, MixChange::Weight(Amount::Percent(-37)));
     model.remove_mix(3);
     model.set_mix_channel(0, 9);
     let new = model.add_mix(6, None);
     model.change_mix(new, MixChange::Name("New".into()));
+    model.remove_input(0);
+    let new = model.add_input(2, Some(0));
+    model.change_input(new, InputChange::Curve(Curve::Function(3)));
+    model.set_input_name(3, "Flap");
+    model.change_output(1, OutputChange::Max(Limit::Tenths(900)));
+    model.change_output(31, OutputChange::Name("Last".into()));
 }
 
 #[test]
@@ -283,17 +469,19 @@ fn saving_leaves_mixes_that_did_not_change() {
             // Whatever the two layouts are, the mixes end up the same.
             let mut model = Model::parse(&text);
             let other = Model::parse(&other);
-            model.update_mixes(&other);
-            assert!(model.same_mixes(&other), "{name}");
+            model.update(&other);
+            assert!(model.same_parts(&other), "{name}");
             assert_eq!(model.mixes(), other.mixes(), "{name}");
-            assert_eq!(model.inputs(), Model::parse(&text).inputs(), "{name}");
+            assert_eq!(model.input_lines(), other.input_lines(), "{name}");
+            assert_eq!(model.inputs(), other.inputs(), "{name}");
+            assert_eq!(model.outputs(), other.outputs(), "{name}");
             let ending = if text.contains('\r') { "\r\n" } else { "\n" };
             let new = model.to_string();
             assert!(new.split_inclusive('\n').all(|l| l.ends_with(ending)));
             assert_eq!(new.contains("\r\n"), text.contains("\r\n"), "{name}");
         }
         let mut model = Model::parse(&text);
-        model.update_mixes(&Model::parse(&text));
+        model.update(&Model::parse(&text));
         assert_eq!(model.to_string(), text, "{name}");
     }
 
@@ -301,16 +489,16 @@ fn saving_leaves_mixes_that_did_not_change() {
     let text = file("companion-glider.yml");
     let mut edited = Model::parse(&file("firmware-glider.yml"));
     let mut model = Model::parse(&text);
-    model.update_mixes(&edited);
+    model.update(&edited);
     assert_eq!(model.to_string(), text);
     edited.change_mix(4, MixChange::Weight(Amount::Percent(12)));
-    model.update_mixes(&edited);
+    model.update(&edited);
     let new = model.to_string();
     let (removed, added) = difference(&text, &new);
     assert_eq!((removed.len(), added), (1, vec!["    weight: 12\n"]));
     edit(&mut edited);
-    model.update_mixes(&edited);
-    assert!(model.same_mixes(&edited));
+    model.update(&edited);
+    assert!(model.same_parts(&edited));
 }
 
 #[test]
