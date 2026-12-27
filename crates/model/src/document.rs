@@ -206,6 +206,17 @@ impl Document {
         self.insert_text(after, &line);
     }
 
+    /// Sets a value directly inside an entry, adding it if it is missing.
+    pub fn set_in_entry(&mut self, at: usize, key: &str, raw: &str) {
+        let inside = self.block(Some(at));
+        if !inside.is_empty() {
+            return self.set_in_item(&inside, key, raw);
+        }
+        let column = self.lines[at].key_column().unwrap_or(0) + 3;
+        let line = format!("{:column$}{key}: {raw}{}", "", self.ending());
+        self.insert_text(at + 1, &line);
+    }
+
     fn list_style(&self, parent: usize) -> Option<ListStyle> {
         let item = self.items(parent).into_iter().next()?;
         let dash = &self.lines[item.start];
@@ -297,13 +308,7 @@ impl Document {
         self.lines.drain(at..self.block(Some(at)).end);
     }
 
-    /// Every value in a list item, as paths such as `curve.type`.
-    pub fn flatten(&self, item: &Range<usize>) -> Vec<(String, String)> {
-        let values = self.paths(item).into_iter();
-        values.map(|(path, at)| (path, self.value(at))).collect()
-    }
-
-    /// Every entry in a list item, by its path.
+    /// Every entry in a list item, by its path, such as `curve.type`.
     pub fn paths(&self, item: &Range<usize>) -> Vec<(String, usize)> {
         let mut parents: Vec<(usize, String)> = Vec::new();
         let mut paths = Vec::new();
@@ -340,21 +345,111 @@ impl Document {
         if style.dash_alone {
             text += &ending;
         }
-        let mut parents: Vec<usize> = Vec::new();
-        for (i, (_, at)) in from.paths(&item).into_iter().enumerate() {
-            let line = &from.lines[at];
-            let own = line.key_column().unwrap_or(0);
-            parents.retain(|&parent| parent < own);
+        for (i, (depth, entry)) in from.outline(item).into_iter().enumerate() {
             let column = if i == 0 && !style.dash_alone {
                 style.key - style.dash - 1
             } else {
-                style.key + parents.len() * style.step()
+                style.key + depth * style.step()
             };
-            parents.push(own);
-            let entry = &line.text[own..line.value.end];
             text += &format!("{:column$}{entry}{ending}", "");
         }
         self.insert_list_text(parent, index, &text);
+    }
+
+    /// Entries without their indentation, and how deeply nested they are.
+    fn outline(&self, range: Range<usize>) -> Vec<(usize, &str)> {
+        let mut parents: Vec<usize> = Vec::new();
+        let entries = self.paths(&range).into_iter().map(|(_, at)| {
+            let line = &self.lines[at];
+            let column = line.key_column().unwrap_or(0);
+            parents.retain(|&parent| parent < column);
+            let depth = parents.len();
+            parents.push(column);
+            (depth, &line.text[column..line.value.end])
+        });
+        entries.collect()
+    }
+
+    /// The lines of an entry and everything nested in it.
+    pub fn entry(&self, at: usize) -> Range<usize> {
+        at..self.block(Some(at)).end
+    }
+
+    /// The entries of a numbered list, such as `0:`, `1:` and `4:`.
+    pub fn numbered(&self, parent: usize) -> Vec<(u32, usize)> {
+        self.children(parent)
+            .filter_map(|(at, key)| Some((key.parse().ok()?, at)))
+            .collect()
+    }
+
+    /// Adds an entry to a numbered list that doesn't have that number yet.
+    /// `entries` go inside it.
+    pub fn insert_numbered(&mut self, parent: usize, number: u32, entries: &[(&str, String)]) {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(key, raw)| (1, format!("{key}: {raw}")))
+            .collect();
+        self.insert_outline(parent, number, &entries);
+    }
+
+    /// Inserts a copy of a numbered entry from another document, laid out like
+    /// its new neighbours.
+    pub fn copy_numbered(&mut self, parent: usize, number: u32, from: &Self, at: usize) {
+        let entries: Vec<_> = from
+            .outline(from.entry(at))
+            .into_iter()
+            .skip(1)
+            .map(|(depth, entry)| (depth, entry.to_owned()))
+            .collect();
+        self.insert_outline(parent, number, &entries);
+    }
+
+    fn insert_outline(&mut self, parent: usize, number: u32, entries: &[(usize, String)]) {
+        if !self.lines[parent].value.is_empty() {
+            self.set_value(parent, "");
+        }
+        let column = |at: usize| self.lines[at].key_column().unwrap_or(0);
+        let neighbours = self.numbered(parent);
+        let first = neighbours.first().map(|&(_, at)| at);
+        let start = first.map_or(column(parent) + 3, column);
+        let step = first
+            .and_then(|at| self.children(at).next())
+            .map_or(start - column(parent), |(at, _)| column(at) - start);
+        let ending = self.ending();
+        let mut text = format!("{:start$}{number}: {ending}", "");
+        for (depth, entry) in entries {
+            let column = start + depth * step;
+            text += &format!("{:column$}{entry}{ending}", "");
+        }
+        let at = neighbours
+            .iter()
+            .find(|&&(other, _)| other > number)
+            .map_or(self.block(Some(parent)).end, |&(_, at)| at);
+        self.insert_text(at, &text);
+    }
+
+    /// Sets a value nested under `parent` in the entries of `range`, adding
+    /// what is missing.
+    pub fn set_nested(&mut self, range: &Range<usize>, parent: &str, key: &str, raw: &str) {
+        if self.find_in(range.clone(), parent).is_none() {
+            self.set_in_item(range, parent, "");
+        }
+        // It may have been added just after the first entry.
+        let range = range.start..range.end + 1;
+        let Some(parent) = self.find_in(range.start..range.end.min(self.lines.len()), parent)
+        else {
+            return;
+        };
+        if let Some(at) = self.find(Some(parent), key) {
+            return self.set_value(at, raw);
+        }
+        let column = self
+            .children(parent)
+            .next()
+            .and_then(|(at, _)| self.lines[at].key_column())
+            .unwrap_or(self.lines[parent].key_column().unwrap_or(0) + 3);
+        let line = format!("{:column$}{key}: {raw}{}", "", self.ending());
+        self.insert_text(self.block(Some(parent)).end, &line);
     }
 
     /// The line ending the document uses.
@@ -442,7 +537,8 @@ mod tests {
             assert_eq!(doc.find_in_item(&items[1], "name"), None);
             // Nested entries are not the item's own.
             assert_eq!(doc.find_in_item(&items[0], "type"), None);
-            assert_eq!(doc.flatten(&items[0])[2], ("curve.type".into(), "1".into()));
+            let (path, at) = &doc.paths(&items[0])[2];
+            assert_eq!((&**path, &*doc.value(*at)), ("curve.type", "1"));
             assert_eq!(doc.value(doc.find(None, "view").unwrap()), "0");
         }
     }

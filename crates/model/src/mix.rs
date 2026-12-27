@@ -5,8 +5,9 @@ use crate::label;
 pub const MAX_MIXES: usize = 64;
 pub const MAX_CHANNELS: u8 = 32;
 pub const NAME_LENGTH: usize = 6;
-const LIMIT: i32 = 500;
-const GLOBAL_VARIABLES: u32 = 9;
+/// How far a mix's weight and offset go.
+pub const MIX_LIMIT: i32 = 500;
+pub(crate) const GLOBAL_VARIABLES: u32 = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Multiplex {
@@ -67,18 +68,19 @@ impl Amount {
         }
     }
 
-    /// Reads what someone typed: a percentage, or `GV1` to `GV9`.
-    pub fn parse(text: &str) -> Result<Self, String> {
+    /// Reads what someone typed: a percentage up to `limit` either way, or
+    /// `GV1` to `GV9`.
+    pub fn parse(text: &str, limit: i32) -> Result<Self, String> {
         let text = text.trim();
         let number = text.trim_end_matches('%').trim_end();
         if let Ok(number) = number.parse::<i32>()
-            && number.abs() <= LIMIT
+            && number.abs() <= limit
         {
             return Ok(Self::Percent(number));
         }
         modern_variable(&text.to_ascii_uppercase())
             .map(Self::Source)
-            .ok_or_else(|| format!("Enter -{LIMIT} to {LIMIT}, or GV1 to GV{GLOBAL_VARIABLES}"))
+            .ok_or_else(|| format!("Enter -{limit} to {limit}, or GV1 to GV{GLOBAL_VARIABLES}"))
     }
 
     /// What to show in an editor. [`Amount::parse`] reads it back, except for
@@ -86,16 +88,21 @@ impl Amount {
     pub fn text(&self) -> String {
         match self {
             Self::Percent(number) => number.to_string(),
-            Self::Source(source) => match source.strip_prefix('!') {
-                Some(source) => format!("-{}", label::source(source, &[])),
-                None => label::source(source, &[]),
-            },
+            Self::Source(source) => source_text(source),
         }
     }
 }
 
+/// A source as [`modern_variable`] reads it, if it is a global variable.
+pub(crate) fn source_text(source: &str) -> String {
+    match source.strip_prefix('!') {
+        Some(source) => format!("-{}", label::source(source, &[])),
+        None => label::source(source, &[]),
+    }
+}
+
 /// `GV3` and `-GV3`, which older files use, as `gv(2)` and `!gv(2)`.
-fn modern_variable(text: &str) -> Option<String> {
+pub(crate) fn modern_variable(text: &str) -> Option<String> {
     let (sign, name) = match text.strip_prefix('-') {
         Some(name) => ("!", name),
         None => ("", text),
@@ -143,12 +150,13 @@ mod tests {
             ("gv1", Amount::Source("gv(0)".into())),
             ("-GV9", Amount::Source("!gv(8)".into())),
         ] {
-            let parsed = Amount::parse(text).unwrap();
+            let parsed = Amount::parse(text, MIX_LIMIT).unwrap();
             assert_eq!(parsed, amount);
-            assert_eq!(Amount::parse(&parsed.text()), Ok(amount));
+            assert_eq!(Amount::parse(&parsed.text(), MIX_LIMIT), Ok(amount));
         }
+        assert!(Amount::parse("101", 100).is_err());
         for text in ["501", "-501", "", "ten", "1.5", "GV0", "GV10", "GV", "--5"] {
-            assert!(Amount::parse(text).is_err(), "{text:?}");
+            assert!(Amount::parse(text, MIX_LIMIT).is_err(), "{text:?}");
         }
     }
 

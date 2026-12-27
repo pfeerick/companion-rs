@@ -6,7 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use model::{Amount, MixChange, Multiplex, SWITCHES, SdCard};
+use model::{
+    Amount, Curve, InputChange, Limit, MixChange, Multiplex, OutputChange, SWITCHES, SdCard, Side,
+};
 use simulator::{Config, Simulator, SwitchPosition};
 
 /// Only one simulator can run at a time in a process.
@@ -107,6 +109,63 @@ fn the_firmware_flies_our_edits() {
         [1024; 4],
         &[(1, 0), (2, 0), (3, 0), (4, 0), (5, 768)],
     );
+}
+
+#[test]
+fn the_firmware_flies_our_inputs_and_outputs() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let folder = tempfile::tempdir().unwrap();
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let config = Config {
+        module: crates.join("../assets/simulator/edgetx-tx16s-simulator.wasm"),
+        sd_card: folder.path().to_owned(),
+    };
+    // Rudder, elevator, throttle and aileron go to the first four channels.
+    drop(Simulator::start(config.clone()).unwrap());
+    let path = SdCard::new(folder.path()).current_model().unwrap();
+    let mut model = SdCard::read_model(&path).unwrap();
+    assert_eq!(model.input_lines().len(), 4);
+
+    let absolute = Curve::Function(3);
+    assert_eq!(Curve::FUNCTIONS[2], "|x|");
+    model.change_input(0, InputChange::Curve(absolute));
+    model.change_input(0, InputChange::Weight(Amount::Percent(-50)));
+
+    // Elevator has a line for each half of its travel.
+    model.change_input(1, InputChange::Side(Side::Positive));
+    model.change_input(1, InputChange::Weight(Amount::Percent(25)));
+    let line = model.add_input(2, Some(1));
+    model.change_input(line, InputChange::Source("Ele".into()));
+    model.change_input(line, InputChange::Side(Side::Negative));
+    model.change_input(line, InputChange::Weight(Amount::Percent(75)));
+    model.change_output(2, OutputChange::Min(Limit::Tenths(-500)));
+    model.change_output(2, OutputChange::Inverted(true));
+
+    model.change_input(3, InputChange::Weight(Amount::Percent(50)));
+    model.change_input(3, InputChange::Offset(Amount::Percent(20)));
+    model.change_output(3, OutputChange::Subtrim(Limit::Tenths(100)));
+    model.change_output(4, OutputChange::Max(Limit::Tenths(1200)));
+
+    // Another input, mixed to a channel of its own.
+    let line = model.add_input(9, None);
+    model.change_input(line, InputChange::Source("SA".into()));
+    model.change_input(line, InputChange::Switch("SA2".into()));
+    model.set_input_name(9, "Gear");
+    let mix = model.add_mix(9, None);
+    model.change_mix(mix, MixChange::Source("I8".into()));
+    SdCard::write_model(&path, &model).unwrap();
+
+    let sim = Simulator::start(config).unwrap();
+    for (index, value) in [-1024, -1024, 1024, 1024].into_iter().enumerate() {
+        sim.set_analog(index, value);
+    }
+    // Throttle is half of full plus 20%, of the 90% that subtrim leaves, plus
+    // that 10%.
+    let expected = [(1, -512), (2, 384), (3, 748), (4, 1229), (9, 0)];
+    wait_for_outputs(&sim, &expected);
+    sim.set_switch(0, SwitchPosition::Down);
+    sim.set_analog(1, 1024);
+    wait_for_outputs(&sim, &[(2, -256), (9, 1024)]);
 }
 
 #[test]

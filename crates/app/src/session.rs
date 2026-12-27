@@ -29,20 +29,18 @@ pub enum Sent {
         /// Whether the radio has this model selected.
         selected: bool,
     },
-    /// The mixes also changed on the radio, so nothing was written.
+    /// The radio changed the same part, so nothing was written.
     Conflict,
     Failed(String),
 }
 
-/// Writes the edited mixes to the card. The radio must be off. `overwrite`
-/// ignores changes that the radio made to the mixes.
+/// Writes the changes to the card. The radio must be off. `overwrite` ignores
+/// changes that the radio made to the same parts.
 pub fn send(card: &SdCard, base: &Saved, edited: &Model, overwrite: bool) -> Sent {
     let write = || -> Result<Sent, model::Error> {
         // The radio may have saved other settings since we read the file.
         let mut model = SdCard::read_model(&base.path)?;
-        if overwrite {
-            model.take_mixes(edited);
-        } else if model.merge_mixes(&base.model, edited).is_err() {
+        if model.merge(&base.model, edited, overwrite).is_err() {
             return Ok(Sent::Conflict);
         }
         SdCard::write_model(&base.path, &model)?;
